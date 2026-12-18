@@ -83,6 +83,7 @@ let onlineUsers = new Map();
 let outbox = [];
 let lastSeenId = 0;
 let historyInfo = null;
+let replayNeedsRender = false;
 let activeRecovery = null;
 
 function wsLog(event, details) {
@@ -585,6 +586,7 @@ function createMessageElement(msg) {
 }
 
 function renderMessages() {
+    replayNeedsRender = false;
     messages.innerHTML = '';
     chatTitle.textContent = currentConversation.name;
 
@@ -835,6 +837,9 @@ function releaseSocket(socket) {
     clearReceiveTimer();
     clearProbeTimer();
     onlineUsers = new Map([[userId, { id: userId, name: getNickname() }]]);
+    if (replayNeedsRender || activeRecovery?.changed) {
+        renderMessages();
+    }
     renderConversationList();
     if (activeRecovery) {
         clearTimeout(activeRecovery.timer);
@@ -898,6 +903,9 @@ function confirmSocketJoin() {
         lastSeenId,
         queuedMessages: outbox.length
     });
+    if (replayNeedsRender) {
+        renderMessages();
+    }
     flushOutbox();
     updateRecoveryControls();
 }
@@ -1300,6 +1308,11 @@ function handleIncoming(event) {
 
         const saved = saveIncomingMessage(msg);
         if (saved) {
+            // Join replays precede presence. Persist every cursor, but paint the batch once.
+            if (!wsJoined) {
+                replayNeedsRender = true;
+                return;
+            }
             if (msg.type === 'newGroup' && msg.groupId && (msg.from === userId || targetUsers(msg).includes(userId))) {
                 currentConversation = conversations[msg.groupId] || currentConversation;
             }
