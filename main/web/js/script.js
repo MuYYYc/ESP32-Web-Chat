@@ -55,6 +55,7 @@ const DEFAULT_AP_HOST = '192.168.4.1';
 const WS_FALLBACK_DELAY_MS = 250;
 const WS_CONNECT_TIMEOUT_MS = 10000;
 const WS_JOIN_TIMEOUT_MS = 15000;
+const WS_PROBE_TIMEOUT_MS = 10000;
 const WS_RECONNECT_MAX_DELAY_MS = 15000;
 const WS_HEARTBEAT_MAX_INTERVAL_MS = 300000;
 const WS_RECEIVE_GRACE_MS = 5000;
@@ -67,6 +68,7 @@ let reconnectTimer = null;
 let connectTimer = null;
 let joinTimer = null;
 let receiveTimer = null;
+let probeTimer = null;
 let heartbeatIntervalMs = WS_HEARTBEAT_MAX_INTERVAL_MS;
 let reconnectDelayMs = 1000;
 let wsUrlAttempt = 0;
@@ -786,6 +788,30 @@ function clearReceiveTimer() {
     }
 }
 
+function clearProbeTimer() {
+    clearTimeout(probeTimer);
+    probeTimer = null;
+}
+
+function chatReady() {
+    return wsJoined && ws?.readyState === WebSocket.OPEN && probeTimer === null;
+}
+
+function probeConnection() {
+    const socket = ws;
+    if (!chatReady()) {
+        return;
+    }
+
+    // Browser connectivity can change while the local ESP32 is still reachable.
+    if (!sendControl('getOnlineUser')) {
+        return;
+    }
+    setStatus('connecting', 'Checking connection...');
+    probeTimer = setTimeout(() => reconnectSocket(socket, 'Connection check timed out'), WS_PROBE_TIMEOUT_MS);
+    updateRecoveryControls();
+}
+
 function releaseSocket(socket) {
     if (ws !== socket) {
         return false;
@@ -796,6 +822,7 @@ function releaseSocket(socket) {
     clearConnectTimer();
     clearJoinTimer();
     clearReceiveTimer();
+    clearProbeTimer();
     onlineUsers = new Map([[userId, { id: userId, name: getNickname() }]]);
     renderConversationList();
     if (activeRecovery) {
@@ -842,11 +869,12 @@ function armJoinTimer(socket) {
 }
 
 function confirmSocketJoin() {
-    if (wsJoined || !ws || ws.readyState !== WebSocket.OPEN) {
+    if ((wsJoined && probeTimer === null) || !ws || ws.readyState !== WebSocket.OPEN) {
         return;
     }
 
     wsJoined = true;
+    clearProbeTimer();
     clearJoinTimer();
     if (reconnectTimer) {
         clearTimeout(reconnectTimer);
@@ -855,7 +883,7 @@ function confirmSocketJoin() {
     reconnectDelayMs = 1000;
     armReceiveTimer(ws);
     setStatus('online', 'Connected');
-    wsLog('Join confirmed', {
+    wsLog('Connection confirmed', {
         lastSeenId,
         queuedMessages: outbox.length
     });
@@ -897,7 +925,7 @@ function queueMessage(message) {
 }
 
 function flushOutbox() {
-    if (!wsJoined || !ws || ws.readyState !== WebSocket.OPEN || outbox.length === 0) {
+    if (!chatReady() || outbox.length === 0) {
         return;
     }
 
@@ -942,9 +970,7 @@ function updateRecoveryControls() {
     }
 
     const restoreBeforeId = Number(historyInfo?.restore_before_id || 0);
-    const canRecover = ws &&
-        ws.readyState === WebSocket.OPEN &&
-        wsJoined &&
+    const canRecover = chatReady() &&
         Number.isSafeInteger(restoreBeforeId) &&
         restoreBeforeId > 1 &&
         otherOnlineUserCount() > 0 &&
@@ -954,7 +980,7 @@ function updateRecoveryControls() {
 
     if (activeRecovery) {
         setRecoveryStatus(`Recovering before #${activeRecovery.restoreBeforeId}...`);
-    } else if (!ws || ws.readyState !== WebSocket.OPEN || !wsJoined) {
+    } else if (!chatReady()) {
         setRecoveryStatus('Connect to recover old messages.');
     } else if (!historyInfo) {
         setRecoveryStatus('Waiting for history boundary.');
@@ -1052,7 +1078,7 @@ function startHistoryRecovery() {
     }
 
     const restoreBeforeId = Number(historyInfo?.restore_before_id || 0);
-    if (!ws || ws.readyState !== WebSocket.OPEN || !wsJoined) {
+    if (!chatReady()) {
         setRecoveryStatus('Connect to the ESP32 first.');
         return;
     }
@@ -1486,7 +1512,7 @@ function sendMessage(event) {
     const message = buildOutgoingMessage(truncateUtf8(text, 256));
     input.value = '';
 
-    if (!wsJoined || !sendRaw(message)) {
+    if (!chatReady() || !sendRaw(message)) {
         queueMessage(message);
     }
 }
@@ -1562,7 +1588,7 @@ function createGroup() {
     renderMessages();
     renderConversationList();
 
-    if (!wsJoined || !sendRaw(message)) {
+    if (!chatReady() || !sendRaw(message)) {
         queueMessage(message);
     }
 }
@@ -1750,13 +1776,18 @@ themeSwitch.addEventListener('change', (event) => {
 
 window.addEventListener('online', () => {
     wsLog('Browser network is online');
-    if (hasJoined && !reconnectBlocked && (!ws || ws.readyState === WebSocket.CLOSED)) {
+    if (!hasJoined || reconnectBlocked) {
+        return;
+    }
+    if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
         if (reconnectTimer) {
             clearTimeout(reconnectTimer);
             reconnectTimer = null;
         }
         reconnectDelayMs = 1000;
         connect();
+    } else {
+        probeConnection();
     }
 });
 
@@ -1764,6 +1795,7 @@ window.addEventListener('offline', () => {
     wsWarn('Browser network is offline', {
         state: wsReadyStateName(ws)
     });
+    probeConnection();
 });
 
 const savedTheme = readStoredValue(STORAGE.theme);
