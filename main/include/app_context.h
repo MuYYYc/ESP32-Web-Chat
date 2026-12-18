@@ -11,7 +11,7 @@
 #include "chat_types.h"
 
 typedef struct {
-    client_slot_t client_slots[MAX_CLIENTS];
+    client_slot_t client_slots[MAX_SESSION_SLOTS];
     SemaphoreHandle_t client_mutex;
     bool presence_broadcast_pending;
     bool heartbeat_sweep_pending;

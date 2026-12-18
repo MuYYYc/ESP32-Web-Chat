@@ -12,7 +12,7 @@ typedef enum {
     CHAT_IDENTITY_OK,
 } chat_identity_status_t;
 
-bool chat_sessions_update_identity(app_context_t *ctx, int fd, const char *user_id, const char *name);
+esp_err_t chat_sessions_update_identity(app_context_t *ctx, int fd, const char *user_id, const char *name);
 bool chat_sessions_ensure_slot(app_context_t *ctx, int fd);
 bool chat_sessions_is_joined(app_context_t *ctx, int fd);
 chat_identity_status_t chat_sessions_check_identity(app_context_t *ctx, int fd, const char *user_id);

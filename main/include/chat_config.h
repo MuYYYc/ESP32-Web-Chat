@@ -8,6 +8,8 @@
 #define CHAT_WIFI_CHANNEL          CONFIG_CHAT_WIFI_CHANNEL
 #define CHAT_MAX_STA_CONN          CONFIG_CHAT_MAX_STA_CONN
 #define MAX_CLIENTS                CONFIG_CHAT_MAX_WS_CLIENTS
+// Allow one extra handshake to identify a reconnect when every user is online.
+#define MAX_SESSION_SLOTS          (MAX_CLIENTS + 1)
 #define MAX_MESSAGES               CONFIG_CHAT_MESSAGE_HISTORY_SIZE
 #define HEARTBEAT_INTERVAL_S       CONFIG_CHAT_HEARTBEAT_INTERVAL_S
 #define MAX_TEXT_BYTES             CONFIG_CHAT_MAX_MESSAGE_TEXT_LEN

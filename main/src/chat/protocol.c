@@ -134,7 +134,7 @@ static esp_err_t relay_payload_to_targets(app_context_t *ctx, cJSON *to, const c
         return ESP_ERR_TIMEOUT;
     }
 
-    for (int i = 0; i < MAX_CLIENTS; i++) {
+    for (int i = 0; i < MAX_SESSION_SLOTS; i++) {
         if (!ctx->client_slots[i].active || !ctx->client_slots[i].joined || ctx->client_slots[i].user_id[0] == '\0') {
             continue;
         }
@@ -199,7 +199,11 @@ static esp_err_t handle_join_message(app_context_t *ctx, int fd, cJSON *root)
         return send_error_and_close(ctx, fd, "server_busy", "Message ID storage is temporarily unavailable");
     }
 
-    if (!chat_sessions_update_identity(ctx, fd, from->valuestring, name->valuestring)) {
+    esp_err_t admission = chat_sessions_update_identity(ctx, fd, from->valuestring, name->valuestring);
+    if (admission == ESP_ERR_NO_MEM) {
+        return send_error_and_close(ctx, fd, "server_busy", "Maximum online users reached");
+    }
+    if (admission != ESP_OK) {
         return send_error_and_close(ctx, fd, "not_registered", "WebSocket client slot was not found");
     }
 

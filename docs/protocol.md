@@ -94,6 +94,7 @@ WebSocket 路径是 `/ws`，只支持文本 JSON 帧。
 行为：
 
 - 绑定 socket 与用户身份。
+- 在 HTTP socket 预算允许时，满员后仍可有一个额外连接等待 `join`。已在线的同一身份可替换旧连接，旧连接收到 `session_replaced` 并关闭；其他身份收到 `server_busy` 并关闭，不增加在线人数上限。
 - 若消息 ID 状态尚未成功加载，返回 `server_busy` 并关闭连接，不确认 join；前端保留待发队列，在重连时重试。
 - `since_id` 可省略；存在时必须是 `0..9007199254740991` 的整数，否则返回 `bad_since_id`。
 - 回放 `id > since_id` 的服务端缓存消息；如果 `since_id` 已经大于当前最新消息，则不重复回放。

@@ -54,7 +54,7 @@ bool chat_ws_broadcast(app_context_t *ctx, const char *payload)
         return false;
     }
 
-    for (int i = 0; i < MAX_CLIENTS; i++) {
+    for (int i = 0; i < MAX_SESSION_SLOTS; i++) {
         if (!ctx->client_slots[i].active || ctx->client_slots[i].closing || !ctx->client_slots[i].joined) {
             continue;
         }

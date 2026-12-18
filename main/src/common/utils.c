@@ -208,7 +208,7 @@ static bool consensus_offset_s(app_context_t *ctx, int64_t *offset_out)
         return false;
     }
 
-    for (int i = 0; i < MAX_CLIENTS; i++) {
+    for (int i = 0; i < MAX_SESSION_SLOTS; i++) {
         if (!ctx->client_slots[i].active ||
             !ctx->client_slots[i].joined ||
             !ctx->client_slots[i].time_offset_valid) {

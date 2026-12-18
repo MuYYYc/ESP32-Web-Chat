@@ -48,81 +48,65 @@ static bool mark_slot_closing(client_slot_t *slot)
     return was_joined;
 }
 
-bool chat_sessions_update_identity(app_context_t *ctx, int fd, const char *user_id, const char *name)
+esp_err_t chat_sessions_update_identity(app_context_t *ctx, int fd, const char *user_id, const char *name)
 {
-    bool updated = false;
-    int stale_fds[MAX_CLIENTS];
-    int stale_count = 0;
-
-    if (ctx == NULL || xSemaphoreTake(ctx->client_mutex, portMAX_DELAY) != pdTRUE) {
-        return false;
+    client_slot_t *target = NULL;
+    client_slot_t *previous = NULL;
+    int other_users = 0;
+    if (ctx == NULL || user_id == NULL || name == NULL ||
+        xSemaphoreTake(ctx->client_mutex, portMAX_DELAY) != pdTRUE) {
+        return ESP_ERR_INVALID_STATE;
     }
 
-    int free_slot = -1;
-    int fd_slot = -1;
-    for (int i = 0; i < MAX_CLIENTS; i++) {
-        if (ctx->client_slots[i].active && !ctx->client_slots[i].closing && ctx->client_slots[i].fd == fd) {
-            fd_slot = i;
+    for (int i = 0; i < MAX_SESSION_SLOTS; i++) {
+        client_slot_t *slot = &ctx->client_slots[i];
+        if (!slot->active || slot->closing) {
             continue;
         }
-        if (!ctx->client_slots[i].active && free_slot < 0) {
-            free_slot = i;
-        }
-    }
-
-    int target = fd_slot >= 0 ? fd_slot : free_slot;
-    if (target >= 0) {
-        bool identity_changed = ctx->client_slots[target].fd != fd ||
-            ctx->client_slots[target].user_id[0] == '\0' ||
-            user_id == NULL ||
-            strcmp(ctx->client_slots[target].user_id, user_id) != 0;
-        ctx->client_slots[target].fd = fd;
-        ctx->client_slots[target].active = true;
-        ctx->client_slots[target].closing = false;
-        ctx->client_slots[target].joined = true;
-        ctx->client_slots[target].is_alive = true;
-        ctx->client_slots[target].registered_at_s = device_uptime_s();
-        ctx->client_slots[target].last_ping_s = ctx->client_slots[target].registered_at_s;
-        if (identity_changed) {
-            ctx->client_slots[target].time_offset_valid = false;
-            ctx->client_slots[target].time_offset_s = 0;
-        }
-        copy_bounded(ctx->client_slots[target].user_id, sizeof(ctx->client_slots[target].user_id), user_id);
-        copy_bounded(ctx->client_slots[target].name, sizeof(ctx->client_slots[target].name), name);
-        updated = true;
-
-        if (fd_slot < 0) {
-            ESP_LOGW(TAG, "Recovered missing WebSocket client slot for fd=%d", fd);
-        }
-    }
-
-    if (updated && user_id != NULL) {
-        for (int i = 0; i < MAX_CLIENTS; i++) {
-            if (i == target || !ctx->client_slots[i].active || ctx->client_slots[i].user_id[0] == '\0') {
-                continue;
-            }
-            if (strcmp(ctx->client_slots[i].user_id, user_id) == 0) {
-                if (ctx->client_slots[i].fd >= 0 && ctx->client_slots[i].fd != fd && stale_count < MAX_CLIENTS) {
-                    stale_fds[stale_count++] = ctx->client_slots[i].fd;
-                }
-                mark_slot_closing(&ctx->client_slots[i]);
+        if (slot->fd == fd) {
+            target = slot;
+        } else if (slot->joined) {
+            if (strcmp(slot->user_id, user_id) == 0) {
+                previous = slot;
+            } else {
+                other_users++;
             }
         }
     }
+
+    if (!target || (target->joined && strcmp(target->user_id, user_id) != 0)) {
+        xSemaphoreGive(ctx->client_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (other_users >= MAX_CLIENTS) {
+        xSemaphoreGive(ctx->client_mutex);
+        return ESP_ERR_NO_MEM;
+    }
+
+    int stale_fd = previous ? previous->fd : -1;
+    if (previous) {
+        mark_slot_closing(previous);
+    }
+    target->joined = true;
+    target->is_alive = true;
+    target->registered_at_s = device_uptime_s();
+    target->last_ping_s = target->registered_at_s;
+    copy_bounded(target->user_id, sizeof(target->user_id), user_id);
+    copy_bounded(target->name, sizeof(target->name), name);
 
     xSemaphoreGive(ctx->client_mutex);
 
-    for (int i = 0; i < stale_count; i++) {
-        esp_err_t notify_ret = chat_ws_send_error(ctx, stale_fds[i], "session_replaced",
+    if (stale_fd >= 0) {
+        esp_err_t notify_ret = chat_ws_send_error(ctx, stale_fd, "session_replaced",
                                                   "This user connected from another browser session");
         if (notify_ret != ESP_OK) {
             ESP_LOGW(TAG, "Failed to notify replaced session fd=%d: %s",
-                     stale_fds[i], esp_err_to_name(notify_ret));
+                     stale_fd, esp_err_to_name(notify_ret));
         }
-        chat_ws_close_client(ctx, stale_fds[i]);
+        chat_ws_close_client(ctx, stale_fd);
     }
 
-    return updated;
+    return ESP_OK;
 }
 
 bool chat_sessions_ensure_slot(app_context_t *ctx, int fd)
@@ -134,7 +118,7 @@ bool chat_sessions_ensure_slot(app_context_t *ctx, int fd)
         return false;
     }
 
-    for (int i = 0; i < MAX_CLIENTS; i++) {
+    for (int i = 0; i < MAX_SESSION_SLOTS; i++) {
         if (ctx->client_slots[i].active && ctx->client_slots[i].fd == fd) {
             fd_known = true;
             if (ctx->client_slots[i].closing) {
@@ -147,7 +131,7 @@ bool chat_sessions_ensure_slot(app_context_t *ctx, int fd)
     }
 
     if (!ready && !fd_known) {
-        for (int i = 0; i < MAX_CLIENTS; i++) {
+        for (int i = 0; i < MAX_SESSION_SLOTS; i++) {
             if (!ctx->client_slots[i].active) {
                 ctx->client_slots[i].fd = fd;
                 ctx->client_slots[i].active = true;
@@ -179,7 +163,7 @@ bool chat_sessions_is_joined(app_context_t *ctx, int fd)
         return false;
     }
 
-    for (int i = 0; i < MAX_CLIENTS; i++) {
+    for (int i = 0; i < MAX_SESSION_SLOTS; i++) {
         if (ctx->client_slots[i].active && !ctx->client_slots[i].closing && ctx->client_slots[i].fd == fd) {
             joined = ctx->client_slots[i].joined && ctx->client_slots[i].user_id[0] != '\0';
             break;
@@ -198,7 +182,7 @@ chat_identity_status_t chat_sessions_check_identity(app_context_t *ctx, int fd, 
         return status;
     }
 
-    for (int i = 0; i < MAX_CLIENTS; i++) {
+    for (int i = 0; i < MAX_SESSION_SLOTS; i++) {
         client_slot_t *slot = &ctx->client_slots[i];
         if (!slot->active || slot->closing || slot->fd != fd) {
             continue;
@@ -231,7 +215,7 @@ void chat_sessions_update_time_sample(app_context_t *ctx, int fd, const cJSON *r
         return;
     }
 
-    for (int i = 0; i < MAX_CLIENTS; i++) {
+    for (int i = 0; i < MAX_SESSION_SLOTS; i++) {
         if (ctx->client_slots[i].active && !ctx->client_slots[i].closing &&
             ctx->client_slots[i].joined && ctx->client_slots[i].fd == fd) {
             ctx->client_slots[i].time_offset_s = offset;
@@ -251,7 +235,7 @@ bool chat_sessions_mark_alive(app_context_t *ctx, int fd)
         return false;
     }
 
-    for (int i = 0; i < MAX_CLIENTS; i++) {
+    for (int i = 0; i < MAX_SESSION_SLOTS; i++) {
         if (ctx->client_slots[i].active && !ctx->client_slots[i].closing &&
             ctx->client_slots[i].joined && ctx->client_slots[i].fd == fd) {
             ctx->client_slots[i].is_alive = true;
@@ -272,7 +256,7 @@ bool chat_sessions_mark_closing(app_context_t *ctx, int fd)
         return false;
     }
 
-    for (int i = 0; i < MAX_CLIENTS; i++) {
+    for (int i = 0; i < MAX_SESSION_SLOTS; i++) {
         if (ctx->client_slots[i].active && ctx->client_slots[i].fd == fd) {
             was_joined = mark_slot_closing(&ctx->client_slots[i]) || was_joined;
         }
@@ -291,7 +275,7 @@ bool chat_sessions_remove_by_fd(app_context_t *ctx, int fd)
         return false;
     }
 
-    for (int i = 0; i < MAX_CLIENTS; i++) {
+    for (int i = 0; i < MAX_SESSION_SLOTS; i++) {
         if (ctx->client_slots[i].active && ctx->client_slots[i].fd == fd) {
             clear_slot_identity(&ctx->client_slots[i]);
             removed = true;
@@ -333,7 +317,7 @@ char *chat_sessions_build_online_users_payload(app_context_t *ctx)
     cJSON_AddBoolToObject(to, "all", true);
 
     if (xSemaphoreTake(ctx->client_mutex, portMAX_DELAY) == pdTRUE) {
-        for (int i = 0; i < MAX_CLIENTS; i++) {
+        for (int i = 0; i < MAX_SESSION_SLOTS; i++) {
             if (!ctx->client_slots[i].active || ctx->client_slots[i].closing ||
                 !ctx->client_slots[i].joined || ctx->client_slots[i].user_id[0] == '\0') {
                 continue;
@@ -454,7 +438,7 @@ static void heartbeat_sweep_work(void *arg)
     int64_t now_s = device_uptime_s();
     int ping_fds[MAX_CLIENTS];
     int ping_count = 0;
-    int close_fds[MAX_CLIENTS];
+    int close_fds[MAX_SESSION_SLOTS];
     int close_count = 0;
     if (ctx == NULL || xSemaphoreTake(ctx->client_mutex, portMAX_DELAY) != pdTRUE) {
         return;
@@ -463,7 +447,7 @@ static void heartbeat_sweep_work(void *arg)
     bool delayed = now_s - ctx->last_heartbeat_sweep_s > HEARTBEAT_INTERVAL_S;
     ctx->last_heartbeat_sweep_s = now_s;
 
-    for (int i = 0; i < MAX_CLIENTS; i++) {
+    for (int i = 0; i < MAX_SESSION_SLOTS; i++) {
         if (!ctx->client_slots[i].active || ctx->client_slots[i].closing) {
             continue;
         }
@@ -477,7 +461,7 @@ static void heartbeat_sweep_work(void *arg)
                 continue;
             }
             ESP_LOGW(TAG, "Client fd=%d did not join; closing", ctx->client_slots[i].fd);
-            if (close_count < MAX_CLIENTS) {
+            if (close_count < MAX_SESSION_SLOTS) {
                 close_fds[close_count++] = ctx->client_slots[i].fd;
             }
             mark_slot_closing(&ctx->client_slots[i]);
@@ -494,7 +478,7 @@ static void heartbeat_sweep_work(void *arg)
                 continue;
             }
             ESP_LOGW(TAG, "Client fd=%d missed heartbeat; closing", ctx->client_slots[i].fd);
-            if (close_count < MAX_CLIENTS) {
+            if (close_count < MAX_SESSION_SLOTS) {
                 close_fds[close_count++] = ctx->client_slots[i].fd;
             }
             mark_slot_closing(&ctx->client_slots[i]);
