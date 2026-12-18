@@ -50,6 +50,9 @@ const STORAGE = {
 const MAX_LOCAL_MESSAGES = 2000;
 const MAX_OUTBOX_MESSAGES = 30;
 const MAX_SAFE_MESSAGE_ID = Number.MAX_SAFE_INTEGER;
+const MAX_SUPPORTED_TEXT_BYTES = 1024;
+const DEFAULT_TEXT_BYTES = 256;
+const DEFAULT_PAYLOAD_BYTES = 1024;
 const HISTORY_RECOVERY_WINDOW_MS = 4000;
 const DEFAULT_AP_HOST = '192.168.4.1';
 const WS_FALLBACK_DELAY_MS = 250;
@@ -383,7 +386,8 @@ function validHistoryMessage(msg) {
     if (!validMessageTarget(msg.to) || !Number.isFinite(Number(msg.timestamp))) {
         return false;
     }
-    if (typeof msg.data !== 'string' || wsDataSize(msg.data) > 256) {
+    // Replay precedes historyInfo, so receive/cache validation uses the Kconfig ceiling.
+    if (typeof msg.data !== 'string' || wsDataSize(msg.data) > MAX_SUPPORTED_TEXT_BYTES) {
         return false;
     }
     if (msg.type === 'text' && msg.data.length === 0) {
@@ -724,6 +728,13 @@ function updateOnlineUsers(data) {
     updateRecoveryControls();
 }
 
+function fitsServerLimits(payload) {
+    const text = payload.type === 'historyResponse' ? payload.message.data : payload.data;
+    const maxText = historyInfo?.max_text_bytes ?? DEFAULT_TEXT_BYTES;
+    const maxPayload = historyInfo?.max_ws_payload_bytes ?? DEFAULT_PAYLOAD_BYTES;
+    return wsDataSize(text) <= maxText && wsDataSize(JSON.stringify(payload)) <= maxPayload;
+}
+
 function sendRaw(payload) {
     const socket = ws;
     if (!socket || socket.readyState !== WebSocket.OPEN) {
@@ -905,13 +916,18 @@ function resetSinceIdAndReconnect() {
 }
 
 function sendControl(type, extra = {}) {
-    return sendRaw({
+    const payload = {
         type,
         from: userId,
         name: getNickname(),
         timestamp: Math.floor(Date.now() / 1000),
         ...extra
-    });
+    };
+    if (type !== 'join' && !fitsServerLimits(payload)) {
+        wsWarn('Skipped oversized control message', { type });
+        return false;
+    }
+    return sendRaw(payload);
 }
 
 function queueMessage(message) {
@@ -929,18 +945,27 @@ function flushOutbox() {
         return;
     }
 
-    const pending = [...outbox];
+    const pending = outbox;
+    const remaining = [];
     let sent = 0;
-    for (const message of pending) {
+    for (const [index, message] of pending.entries()) {
         message.timestamp = Math.floor(Date.now() / 1000);
+        if (!fitsServerLimits(message)) {
+            remaining.push(message);
+            continue;
+        }
         if (!sendRaw(message)) {
+            remaining.push(...pending.slice(index));
             break;
         }
         sent += 1;
     }
 
-    outbox = pending.slice(sent);
+    outbox = remaining;
     saveOutbox();
+    if (wsJoined && remaining.length > 0) {
+        showSystemMessage('Some queued messages exceed the server limits and remain pending.');
+    }
     if (sent > 0) {
         wsLog('Flushed queued messages', {
             sent,
@@ -1127,6 +1152,12 @@ function handleHistoryInfo(msg) {
     }
 
     historyInfo = {
+        max_ws_payload_bytes: Number.isInteger(msg.max_ws_payload_bytes) &&
+            msg.max_ws_payload_bytes >= 128 && msg.max_ws_payload_bytes <= 4096
+            ? msg.max_ws_payload_bytes : historyInfo?.max_ws_payload_bytes ?? DEFAULT_PAYLOAD_BYTES,
+        max_text_bytes: Number.isInteger(msg.max_text_bytes) &&
+            msg.max_text_bytes >= 32 && msg.max_text_bytes <= MAX_SUPPORTED_TEXT_BYTES
+            ? msg.max_text_bytes : historyInfo?.max_text_bytes ?? DEFAULT_TEXT_BYTES,
         boot_start_id: Number(msg.boot_start_id) || 0,
         current_id: Number(msg.current_id) || 0,
         earliest_id: Number(msg.earliest_id) || 0,
@@ -1140,7 +1171,7 @@ function handleHistoryInfo(msg) {
 }
 
 function handleHistoryRequest(msg) {
-    if (msg.from === userId ||
+    if (!wsJoined || msg.from === userId ||
         !validUserId(msg.from) ||
         typeof msg.requestId !== 'string' ||
         msg.requestId.length === 0 ||
@@ -1153,19 +1184,20 @@ function handleHistoryRequest(msg) {
         return;
     }
 
-    allMessages
-        .filter((stored) => !stored.recovered)
-        .filter((stored) => validHistoryMessage(stored))
-        .filter((stored) => Number(stored.id) < restoreBeforeId)
-        .filter((stored) => isMessageVisibleToUser(stored, msg.from))
-        .sort((a, b) => Number(a.id) - Number(b.id))
-        .forEach((stored) => {
-            sendControl('historyResponse', {
-                requestId: msg.requestId.slice(0, 63),
-                to: { all: false, users: [msg.from] },
-                message: historyMessagePayload(stored)
-            });
+    // saveMessages keeps the cache in ascending ID order.
+    for (const stored of allMessages) {
+        if (!wsJoined || ws?.readyState !== WebSocket.OPEN || Number(stored.id) >= restoreBeforeId) {
+            break;
+        }
+        if (stored.recovered || !validHistoryMessage(stored) || !isMessageVisibleToUser(stored, msg.from)) {
+            continue;
+        }
+        sendControl('historyResponse', {
+            requestId: msg.requestId,
+            to: { all: false, users: [msg.from] },
+            message: historyMessagePayload(stored)
         });
+    }
 }
 
 function handleHistoryResponse(msg) {
@@ -1509,7 +1541,11 @@ function sendMessage(event) {
         return;
     }
 
-    const message = buildOutgoingMessage(truncateUtf8(text, 256));
+    const message = buildOutgoingMessage(text);
+    if (!fitsServerLimits(message)) {
+        showSystemMessage('Message exceeds the ESP32 limit. Shorten it and try again.');
+        return;
+    }
     input.value = '';
 
     if (!chatReady() || !sendRaw(message)) {
@@ -1573,6 +1609,11 @@ function createGroup() {
         data: `${getNickname()} created ${groupName}`,
         timestamp: Math.floor(Date.now() / 1000)
     };
+
+    if (!fitsServerLimits(message)) {
+        alert('Group details exceed the ESP32 limit. Select fewer users and try again.');
+        return;
+    }
 
     conversations[groupId] = {
         id: groupId,

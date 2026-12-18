@@ -260,9 +260,16 @@ WebSocket 路径是 `/ws`，只支持文本 JSON 帧。
   "count": 100,
   "capacity": 100,
   "heartbeat_interval_s": 30,
+  "max_ws_payload_bytes": 1024,
+  "max_text_bytes": 256,
   "has_more_before": true
 }
 ```
+
+`max_ws_payload_bytes` 和 `max_text_bytes` 是当前固件的接收限制，旧服务端未提供时网页按默认值 1024 和 256 字节发送。
+网页按完整 JSON 的 UTF-8 字节数检查，超限草稿保留，超限待发项保留且不阻塞后续消息。
+跨设备恢复时，如果包装成 `historyResponse` 后超限，网页跳过该条并记录警告，不中断连接。
+回放先于 `historyInfo`，所以接收和本地缓存按固件支持的正文上限 1024 字节校验。
 
 `heartbeat_interval_s` 是可选兼容字段。网页在两倍心跳周期加 5 秒内收不到服务端流量时，
 会解除旧 socket 的状态绑定并重连，不依赖浏览器及时触发 `onclose`。

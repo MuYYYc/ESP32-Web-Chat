@@ -59,6 +59,8 @@ int main(void)
     char *info = chat_history_build_info_payload(&ctx);
     cJSON *root = cJSON_Parse(info);
     assert(cJSON_GetObjectItemCaseSensitive(root, "heartbeat_interval_s")->valueint == HEARTBEAT_INTERVAL_S);
+    assert(cJSON_GetObjectItemCaseSensitive(root, "max_ws_payload_bytes")->valueint == MAX_WS_PAYLOAD_BYTES);
+    assert(cJSON_GetObjectItemCaseSensitive(root, "max_text_bytes")->valueint == MAX_TEXT_BYTES);
     cJSON_Delete(root);
     free(info);
     reset();

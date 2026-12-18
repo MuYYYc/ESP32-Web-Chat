@@ -99,6 +99,8 @@ char *chat_history_build_info_payload(app_context_t *ctx)
     cJSON_AddStringToObject(root, "from", "server");
     cJSON_AddNumberToObject(root, "timestamp", current_timestamp_s(ctx));
     cJSON_AddNumberToObject(root, "heartbeat_interval_s", HEARTBEAT_INTERVAL_S);
+    cJSON_AddNumberToObject(root, "max_ws_payload_bytes", MAX_WS_PAYLOAD_BYTES);
+    cJSON_AddNumberToObject(root, "max_text_bytes", MAX_TEXT_BYTES);
 
     cJSON *to = cJSON_AddObjectToObject(root, "to");
     cJSON *users = to ? cJSON_AddArrayToObject(to, "users") : NULL;
