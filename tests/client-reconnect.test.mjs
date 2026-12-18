@@ -2,6 +2,47 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { client, message, connect, presence } from './client-helpers.mjs';
 
+const peers = { ...presence, data: [...presence.data, { id: 'bob', name: 'Bob' }] };
+
+test('a replaced tab immediately stops processing frames even before onclose', () => {
+    const app = client({}, { deferClose: true });
+    const socket = connect(app);
+    socket.receive({ type: 'historyInfo', restore_before_id: 20 });
+    socket.receive(peers);
+    app.evaluate('startHistoryRecovery()');
+    socket.receive({ type: 'error', code: 'session_replaced' });
+    app.evaluate("input.value = 'pending'; sendMessage({ preventDefault() {} })");
+    socket.receive(peers);
+    socket.receive(message(42));
+    assert.equal(app.evaluate('wsJoined'), false);
+    assert.equal(app.evaluate('activeRecovery'), null);
+    assert.equal(app.evaluate('otherOnlineUserCount()'), 0);
+    assert.equal(app.evaluate('lastSeenId'), 0);
+    assert.equal(app.evaluate('outbox.length'), 1);
+    assert.equal(socket.sent.some((msg) => msg.type === 'text'), false);
+    socket.finishClose();
+    app.tick(60000);
+    assert.equal(app.sockets.length, 1);
+});
+
+test('a failed outbox flush cannot reinstall presence or a stale history boundary', () => {
+    const app = client();
+    const socket = connect(app);
+    socket.receive({ type: 'historyInfo', restore_before_id: 20 });
+    app.evaluate("input.value = 'pending'; sendMessage({ preventDefault() {} })");
+    socket.failSend = true;
+    socket.receive(peers);
+    assert.equal(app.evaluate('wsJoined'), false);
+    assert.equal(app.evaluate('otherOnlineUserCount()'), 0);
+    assert.equal(app.evaluate('outbox.length'), 1);
+    app.tick(1000);
+    const next = app.sockets[1];
+    next.open();
+    next.receive(peers);
+    assert.equal(app.evaluate('recoverHistoryBtn.disabled'), true);
+    assert.deepEqual(next.sent.map((msg) => msg.type), ['join', 'text']);
+});
+
 test('a stuck handshake falls back and stale events cannot replace its successor', () => {
     const app = client();
     app.evaluate('connect()');

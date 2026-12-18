@@ -792,6 +792,7 @@ function releaseSocket(socket) {
     }
     ws = null;
     wsJoined = false;
+    historyInfo = null;
     clearConnectTimer();
     clearJoinTimer();
     clearReceiveTimer();
@@ -1206,7 +1207,10 @@ function handleIncoming(event) {
                 return;
             }
             confirmSocketJoin();
-            updateOnlineUsers(msg.data);
+            // Flushing queued messages during confirmation can retire this socket.
+            if (wsJoined) {
+                updateOnlineUsers(msg.data);
+            }
             return;
         }
 
@@ -1218,9 +1222,10 @@ function handleIncoming(event) {
                 resetSinceIdAndReconnect();
             } else if (msg.code === 'session_replaced') {
                 reconnectBlocked = true;
-                wsJoined = false;
-                clearJoinTimer();
-                clearReceiveTimer();
+                const replaced = ws;
+                if (replaced && releaseSocket(replaced)) {
+                    replaced.close();
+                }
                 if (reconnectTimer) {
                     clearTimeout(reconnectTimer);
                     reconnectTimer = null;
@@ -1296,6 +1301,9 @@ function connect() {
             url: ws.url
         });
         return;
+    }
+    if (ws) {
+        releaseSocket(ws);
     }
 
     setStatus('connecting', 'Connecting...');
