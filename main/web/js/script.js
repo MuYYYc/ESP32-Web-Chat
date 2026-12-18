@@ -82,6 +82,7 @@ let conversations = {};
 let onlineUsers = new Map();
 let outbox = [];
 let lastSeenId = 0;
+let cursorResetPending = false;
 let historyInfo = null;
 let replayNeedsRender = false;
 let activeRecovery = null;
@@ -245,8 +246,9 @@ function defaultConversation() {
 }
 
 function loadState() {
-    const storedMessages = readJSON(STORAGE.messages, []);
+    const storedMessages = readJSON(STORAGE.messages, null);
     allMessages = Array.isArray(storedMessages) ? storedMessages.filter(validHistoryMessage) : [];
+    const intact = Array.isArray(storedMessages) && storedMessages.length === allMessages.length;
     const storedConversations = readJSON(STORAGE.conversations, {});
     conversations = Object.create(null);
     if (storedConversations && typeof storedConversations === 'object' && !Array.isArray(storedConversations)) {
@@ -263,13 +265,18 @@ function loadState() {
     outbox = Array.isArray(storedOutbox)
         ? storedOutbox.filter((msg) => validHistoryMessage({ ...msg, id: 1 }) && msg.from === userId)
         : [];
-    const storedLastSeenId = Number(readStoredValue(STORAGE.lastSeenId) || 0);
-    lastSeenId = Number.isSafeInteger(storedLastSeenId) && storedLastSeenId >= 0 ? storedLastSeenId : 0;
-
-    const localMaxId = allMessages
-        .filter((msg) => !msg.recovered)
-        .reduce((maxId, msg) => Math.max(maxId, Number(msg.id) || 0), 0);
-    lastSeenId = Math.max(lastSeenId, localMaxId);
+    const storedCursor = readStoredValue(STORAGE.lastSeenId);
+    const cursor = Number(storedCursor);
+    if (!intact || !Number.isSafeInteger(cursor) || cursor < 0) {
+        lastSeenId = 0;
+        cursorResetPending = true;
+    } else if (storedCursor === null) {
+        lastSeenId = allMessages.reduce((maxId, msg) =>
+            msg.recovered ? maxId : Math.max(maxId, Number(msg.id)), 0);
+    } else {
+        // A lower cursor can represent a reset or a partially completed repair.
+        lastSeenId = cursor;
+    }
     // Persist the message snapshot before advancing its durable replay cursor.
     if (saveMessages()) {
         writeStoredValue(STORAGE.lastSeenId, String(lastSeenId));
@@ -296,6 +303,13 @@ function saveMessages() {
         ].sort((a, b) => Number(a.id) - Number(b.id));
     } else {
         allMessages = sorted;
+    }
+    // Never replace a damaged snapshot with a clean-looking subset under a stale cursor.
+    if (cursorResetPending) {
+        if (!writeStoredValue(STORAGE.lastSeenId, '0')) {
+            return false;
+        }
+        cursorResetPending = false;
     }
     return writeJSON(STORAGE.messages, allMessages);
 }
@@ -356,8 +370,7 @@ function isMessageVisibleToUser(msg, targetUserId) {
 }
 
 function isSafeMessageId(id) {
-    const numericId = Number(id);
-    return Number.isSafeInteger(numericId) && numericId > 0 && numericId <= MAX_SAFE_MESSAGE_ID;
+    return Number.isSafeInteger(id) && id > 0 && id <= MAX_SAFE_MESSAGE_ID;
 }
 
 function validUserId(value) {
@@ -384,7 +397,7 @@ function validHistoryMessage(msg) {
     if (!validUserId(msg.from) || typeof msg.name !== 'string' || msg.name.length === 0 || wsDataSize(msg.name) > 31) {
         return false;
     }
-    if (!validMessageTarget(msg.to) || !Number.isFinite(Number(msg.timestamp))) {
+    if (!validMessageTarget(msg.to) || !Number.isFinite(msg.timestamp)) {
         return false;
     }
     // Replay precedes historyInfo, so receive/cache validation uses the Kconfig ceiling.
@@ -492,8 +505,8 @@ function saveIncomingMessage(msg) {
         return false;
     }
 
-    const id = Number(msg.id);
-    if (!isSafeMessageId(id) || allMessages.some((stored) => Number(stored.id) === id)) {
+    const id = msg.id;
+    if (allMessages.some((stored) => stored.id === id)) {
         if (saveMessages()) {
             rememberSeenId(id);
         }
@@ -912,7 +925,7 @@ function confirmSocketJoin() {
 
 function resetSinceIdAndReconnect() {
     lastSeenId = 0;
-    writeStoredValue(STORAGE.lastSeenId, '0');
+    cursorResetPending = !writeStoredValue(STORAGE.lastSeenId, '0');
     reconnectBlocked = false;
     wsJoined = false;
     clearJoinTimer();

@@ -87,8 +87,9 @@ test('a socket without join progress times out and reconnects', () => {
 });
 
 test('bad_since_id clears the cursor and session_replaced suppresses reconnect', () => {
-    const app = client({ 'esp-chat-last-seen-id': '100' });
+    const app = client({ 'esp-chat-messages': '[]', 'esp-chat-last-seen-id': '100' });
     let socket = connect(app);
+    assert.equal(socket.sent[0].since_id, 100);
     socket.receive({ type: 'error', code: 'bad_since_id' });
     assert.equal(app.storage.get('esp-chat-last-seen-id'), '0');
     app.tick(1000);
